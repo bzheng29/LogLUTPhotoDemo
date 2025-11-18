@@ -1,0 +1,35 @@
+# macOS
+.DS_Store
+
+# Xcode workspace/user data
+*.xcworkspace/
+xcuserdata/
+*.xcuserstate
+*.xcuserdatad
+
+# Build products
+DerivedData/
+build/
+*.build/
+*.xcarchive
+
+# Swift Package Manager
+.swiftpm/
+.build/
+
+# CocoaPods / Carthage artifacts
+Pods/
+Carthage/Build/
+
+# Playground data
+timeline.xctimeline
+playground.xcworkspace
+
+# Fastlane/metadata
+fastlane/report.xml
+fastlane/screenshots/
+fastlane/test_output/
+
+# Misc editor swap files
+*.swp
+*.swo
