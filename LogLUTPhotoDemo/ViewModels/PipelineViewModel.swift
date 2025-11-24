@@ -24,8 +24,24 @@ final class PipelineViewModel: ObservableObject {
     private var activeLUT: CubeLUT?
     private var gradedImage: CIImage?
 
-    func setSourceImage(_ image: CIImage?) {
-        sourceImage = image
+    private var isSourceLogEncoded = false
+    private var inputGain: Float?
+
+    func setSourceImage(_ image: CIImage?, isAppleLogEncoded: Bool = false, inputGain: Float? = nil) {
+        if let image {
+            print("🧪 [PipelineViewModel] Received Source Image:")
+            print("   - ColorSpace: \(image.colorSpace?.name as String? ?? "nil")")
+            print("   - AppleLogEncoded: \(image.appleLogEncoded)")
+            print("   - Is Scientific Log: \(isAppleLogEncoded)")
+            print("   - Input Gain: \(inputGain ?? 1.0)")
+            sourceImage = image
+            isSourceLogEncoded = isAppleLogEncoded
+            self.inputGain = inputGain
+        } else {
+            sourceImage = nil
+            isSourceLogEncoded = false
+            self.inputGain = nil
+        }
         processIfPossible()
     }
 
@@ -46,10 +62,13 @@ final class PipelineViewModel: ObservableObject {
         isProcessing = true
         let pipeline = self.pipeline
         let scale = screenScale
+        let isLog = isSourceLogEncoded
+        let gain = inputGain
+        
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             guard let self else { return }
             // Apple Log 管线输出 CIImage，再转换成当前屏幕分辨率的 UIImage 供预览。
-            let processed = pipeline.process(sourceImage, lut: lut, intensity: self.intensity) ?? sourceImage
+            let processed = pipeline.process(sourceImage, lut: lut, intensity: self.intensity, isAppleLogEncoded: isLog, inputGain: gain) ?? sourceImage
             let rendered = PipelineViewModel.render(image: processed,
                                                     using: pipeline.context,
                                                     scale: scale)
@@ -60,6 +79,10 @@ final class PipelineViewModel: ObservableObject {
                 self.isProcessing = false
             }
         }
+    }
+    
+    func process(image: CIImage, lut: CubeLUT, isAppleLogEncoded: Bool = false, inputGain: Float? = nil) -> CIImage? {
+        pipeline.process(image, lut: lut, intensity: intensity, isAppleLogEncoded: isAppleLogEncoded, inputGain: inputGain)
     }
 
     func handlePhotoPickerSelection(_ item: PhotosPickerItem?) {
@@ -112,6 +135,6 @@ final class PipelineViewModel: ObservableObject {
                                                   colorSpace: colorSpace) else {
             return nil
         }
-        return UIImage(cgImage: cgImage, scale: scale, orientation: .up)
+        return UIImage(cgImage: cgImage, scale: 1.0, orientation: .up)
     }
 }

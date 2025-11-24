@@ -79,7 +79,8 @@ final class CubeLUTParser {
 
         for rawLine in lines {
             let line = rawLine.trimmingCharacters(in: whitespace)
-            guard let token = line.split(separator: "#").first?.trimmingCharacters(in: whitespace),
+            // Fix: omittingEmptySubsequences: false ensures that if the line starts with #, the first component is empty.
+            guard let token = line.split(separator: "#", omittingEmptySubsequences: false).first?.trimmingCharacters(in: whitespace),
                   !token.isEmpty else { continue }
 
             if token.hasPrefix("LUT_3D_SIZE") {
@@ -141,7 +142,8 @@ final class CubeLUTParser {
                                                  domainMin: domainMin,
                                                  domainMax: domainMax)
         let cubeData = packSamples(normalizedSamples)
-
+        // Don't infer input space from name. Trust the parser's configuration.
+        // Most LUTs in this app are Apple Log -> Rec.709
         return CubeLUT(name: name,
                        size: size,
                        data: cubeData,

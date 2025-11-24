@@ -6,14 +6,17 @@ struct CameraTabView: View {
     @EnvironmentObject private var captureManager: CaptureManager
     @EnvironmentObject private var pipeline: PipelineViewModel
     @EnvironmentObject private var lutManager: LUTManager
-    @State private var showDocumentPicker = false
+    @StateObject private var videoManager = VideoRecordingManager()
+    @State private var showLUTSelector = false
     @State private var showPreviewSheet = false
+    @State private var showVideoPreview = false
     @State private var pickerItem: PhotosPickerItem?
     @State private var selectedMode: CameraMode = .photo
     @State private var selectedLens: CameraLens = .oneX
     @State private var focusIndicatorPoint: CGPoint?
     @State private var focusIndicatorVisible = false
     @State private var focusIndicatorWorkItem: DispatchWorkItem?
+    @State private var showDebugOverlay = false
 
     var body: some View {
         ZStack {
@@ -48,6 +51,42 @@ struct CameraTabView: View {
             }
             .padding(.horizontal, 24)
             .padding(.vertical, 32)
+
+            // Recording indicator
+            if videoManager.recordingState == .recording {
+                VStack {
+                    HStack(spacing: 8) {
+                        Circle()
+                            .fill(Color.red)
+                            .frame(width: 12, height: 12)
+                        Text("REC \(formatDuration(videoManager.recordingDuration))")
+                            .font(.system(.body, design: .monospaced))
+                            .fontWeight(.semibold)
+                            .foregroundColor(.white)
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 8)
+                    .background(Color.black.opacity(0.6), in: Capsule())
+                    .padding(.top, 60)
+
+                    Spacer()
+                }
+            }
+
+            // Debug overlay
+            if showDebugOverlay {
+                DebugOverlay(
+                    captureManager: captureManager,
+                    videoManager: videoManager,
+                    pipeline: pipeline,
+                    lutManager: lutManager
+                )
+                .transition(.move(edge: .bottom).combined(with: .opacity))
+            }
+
+            if videoManager.isProcessingVideo {
+                VideoProcessingHUD()
+            }
         }
         .overlay(alignment: .top) {
             LinearGradient(colors: [.black.opacity(0.65), .clear], startPoint: .top, endPoint: .bottom)
@@ -59,20 +98,44 @@ struct CameraTabView: View {
                 .frame(height: 280)
                 .allowsHitTesting(false)
         }
-        .sheet(isPresented: $showDocumentPicker) {
-            LUTDocumentPicker { url in
-                Task { await lutManager.loadLUT(from: url) }
-                showDocumentPicker = false
-            }
+        .sheet(isPresented: $showLUTSelector) {
+            LUTSelectorView()
+                .environmentObject(lutManager)
         }
         .fullScreenCover(isPresented: $showPreviewSheet) {
             CameraPreviewReviewView()
                 .environmentObject(pipeline)
+                .environmentObject(lutManager)
+        }
+        .fullScreenCover(isPresented: $showVideoPreview) {
+            if let url = videoManager.processedVideoURL {
+                VideoPreviewView(
+                    url: url,
+                    onDismiss: { showVideoPreview = false },
+                    onSave: {
+                        Task {
+                            await videoManager.saveProcessedVideoToPhotos()
+                        }
+                    }
+                )
+            } else {
+                Color.black
+                    .ignoresSafeArea()
+                    .overlay(ProgressView("Preparing video…").foregroundColor(.white))
+            }
         }
         .onAppear {
             captureManager.configureSession()
             captureManager.setContinuousAutoFocusEnabled(selectedLens.supportsAutoFocus)
             captureManager.setZoomFactor(selectedLens.zoomFactor)
+
+            // Setup video recording
+            videoManager.captureSession = captureManager.session
+            videoManager.photoOutput = captureManager.photoOutput
+            videoManager.setupVideoOutput(for: captureManager.session)
+            videoManager.intensity = pipeline.intensity
+            videoManager.activeLUT = lutManager.activeLUT
+            videoManager.isAppleLogEnabled = captureManager.isAppleLogActive
         }
         .onDisappear {
             captureManager.stopSession()
@@ -80,20 +143,32 @@ struct CameraTabView: View {
         .onChange(of: pickerItem) { newValue in
             pipeline.handlePhotoPickerSelection(newValue)
         }
-        .onChange(of: showDocumentPicker) { newValue in
-            if newValue {
-                showPreviewSheet = false
-            }
-        }
         .onReceive(captureManager.$capturedImage.compactMap { $0 }) { image in
-            pipeline.setSourceImage(image)
+            pipeline.setSourceImage(image, isAppleLogEncoded: captureManager.lastPhotoIsScientificLog)
+            showPreviewSheet = true
+        }
+        .onReceive(captureManager.$latestVideoFrame) { image in
+            if let image {
+                videoManager.handleVideoFrame(image)
+            }
         }
         .onReceive(lutManager.$activeLUT) { lut in
             pipeline.setActiveLUT(lut)
+            videoManager.activeLUT = lut
+        }
+        .onChange(of: pipeline.intensity) { newValue in
+            videoManager.intensity = newValue
+        }
+        .onReceive(videoManager.$processedVideoURL.compactMap { $0 }) { url in
+            print("📱 [CameraTabView] Received processed video URL: \(url.lastPathComponent)")
+            showVideoPreview = true
         }
         .onChange(of: selectedLens) { newValue in
             captureManager.setZoomFactor(newValue.zoomFactor)
             captureManager.setContinuousAutoFocusEnabled(newValue.supportsAutoFocus)
+        }
+        .onChange(of: captureManager.isAppleLogActive) { newValue in
+            videoManager.isAppleLogEnabled = newValue
         }
     }
 
@@ -101,7 +176,7 @@ struct CameraTabView: View {
         VStack(alignment: .leading, spacing: 12) {
             HStack {
                 Button {
-                    showDocumentPicker = true
+                    showLUTSelector = true
                 } label: {
                     Image(systemName: "cube.transparent")
                         .font(.title3)
@@ -121,6 +196,19 @@ struct CameraTabView: View {
                     .background(Color.white.opacity(0.2), in: Capsule())
 
                 Spacer()
+
+                // Debug toggle
+                Button {
+                    withAnimation(.easeInOut(duration: 0.3)) {
+                        showDebugOverlay.toggle()
+                    }
+                } label: {
+                    Image(systemName: showDebugOverlay ? "ladybug.fill" : "ladybug")
+                        .font(.title3)
+                        .foregroundColor(showDebugOverlay ? .yellow : .white)
+                        .padding(10)
+                        .background(.ultraThinMaterial, in: Circle())
+                }
 
                 PhotosPicker(selection: $pickerItem, matching: .images) {
                     Image(systemName: "photo.on.rectangle.angled")
@@ -148,7 +236,7 @@ struct CameraTabView: View {
 
     private var bottomBar: some View {
         VStack(spacing: 16) {
-            Text("PHOTO")
+            Text(selectedMode.displayName)
                 .font(.title2.weight(.semibold))
                 .foregroundColor(.white)
                 .tracking(4)
@@ -169,8 +257,11 @@ struct CameraTabView: View {
 
     private var captureControls: some View {
         HStack {
+            // Left button - Preview or Comparison
             Button {
-                if latestPreviewImage != nil {
+                if selectedMode == .video && videoManager.recordingState == .recording {
+                    showPreviewSheet = true
+                } else if latestPreviewImage != nil {
                     showPreviewSheet = true
                 }
             } label: {
@@ -180,7 +271,7 @@ struct CameraTabView: View {
                             .resizable()
                             .scaledToFill()
                     } else {
-                        Image(systemName: "photo")
+                        Image(systemName: selectedMode == .video ? "photo.stack" : "photo")
                             .font(.headline)
                             .foregroundColor(.white.opacity(0.8))
                             .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -198,19 +289,36 @@ struct CameraTabView: View {
 
             Spacer()
 
-            Button(action: captureManager.capturePhoto) {
-                ZStack {
-                    Circle()
-                        .stroke(Color.white.opacity(0.6), lineWidth: 4)
-                        .frame(width: 82, height: 82)
-                    Circle()
-                        .fill(Color.white)
-                        .frame(width: 68, height: 68)
+            // Center button - Capture (photo/video)
+            if selectedMode == .photo {
+                Button(action: captureManager.capturePhoto) {
+                    ZStack {
+                        Circle()
+                            .stroke(Color.white.opacity(0.6), lineWidth: 4)
+                            .frame(width: 82, height: 82)
+                        Circle()
+                            .fill(Color.white)
+                            .frame(width: 68, height: 68)
+                    }
                 }
+            } else {
+                Button(action: handleVideoButton) {
+                    ZStack {
+                        Circle()
+                            .stroke(Color.white.opacity(0.6), lineWidth: 4)
+                            .frame(width: 82, height: 82)
+                        RoundedRectangle(cornerRadius: videoManager.recordingState == .recording ? 8 : 34)
+                            .fill(Color.red)
+                            .frame(width: videoManager.recordingState == .recording ? 32 : 68,
+                                   height: videoManager.recordingState == .recording ? 32 : 68)
+                    }
+                }
+                .animation(.easeInOut(duration: 0.2), value: videoManager.recordingState)
             }
 
             Spacer()
 
+            // Right button - Settings
             Button {
                 showPreviewSheet = true
             } label: {
@@ -232,7 +340,7 @@ struct CameraTabView: View {
                         Button {
                             captureManager.setPhotoResolutionMode(mode)
                         } label: {
-                            Text("\(mode.shortLabel) MP")
+                            Text(captureManager.resolutionLabel(for: mode))
                                 .font(.caption.weight(.semibold))
                                 .foregroundColor(isSelected ? .black : .white)
                                 .padding(.horizontal, 14)
@@ -276,16 +384,26 @@ struct CameraTabView: View {
     }
 
     private var modeSelector: some View {
-        HStack(spacing: 18) {
+        HStack(spacing: 12) {
             ForEach(CameraMode.allCases, id: \.self) { mode in
-                Text(mode.displayName)
-                    .font(.footnote.weight(mode == selectedMode ? .semibold : .regular))
-                    .foregroundColor(mode == selectedMode ? .white : .white.opacity(0.5))
+                Button {
+                    selectMode(mode)
+                } label: {
+                    Text(mode.displayName)
+                        .font(.footnote.weight(mode == selectedMode ? .semibold : .regular))
+                        .foregroundColor(mode == selectedMode ? .black : .white.opacity(0.75))
+                        .padding(.horizontal, 18)
+                        .padding(.vertical, 6)
+                        .background(
+                            Capsule()
+                                .fill(mode == selectedMode ? Color.white : Color.clear)
+                        )
+                }
+                .buttonStyle(.plain)
             }
         }
-        .padding(.horizontal, 24)
-        .padding(.vertical, 8)
-        .background(Color.white.opacity(0.1), in: Capsule())
+        .padding(6)
+        .background(Color.white.opacity(0.12), in: Capsule())
     }
 
     private var latestPreviewImage: UIImage? {
@@ -317,6 +435,32 @@ struct CameraTabView: View {
         }
         focusIndicatorWorkItem = workItem
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.2, execute: workItem)
+    }
+
+    private func handleVideoButton() {
+        if videoManager.recordingState == .recording {
+            videoManager.stopRecording()
+        } else {
+            videoManager.startRecording()
+        }
+    }
+
+    private func selectMode(_ mode: CameraMode) {
+        guard selectedMode != mode else { return }
+
+        if selectedMode == .video && videoManager.recordingState == .recording {
+            videoManager.stopRecording()
+        }
+
+        withAnimation(.easeInOut(duration: 0.2)) {
+            selectedMode = mode
+        }
+    }
+
+    private func formatDuration(_ duration: TimeInterval) -> String {
+        let minutes = Int(duration) / 60
+        let seconds = Int(duration) % 60
+        return String(format: "%d:%02d", minutes, seconds)
     }
 
 }
@@ -354,7 +498,7 @@ extension CameraTabView {
     }
 
     enum CameraMode: String, CaseIterable {
-        case photo, video, portrait
+        case photo, video
 
         var displayName: String {
             rawValue.uppercased()
@@ -375,5 +519,26 @@ private struct FocusIndicatorView: View {
                 .frame(width: 6, height: 6)
         }
         .shadow(color: .black.opacity(0.5), radius: 8)
+    }
+}
+
+private struct VideoProcessingHUD: View {
+    var body: some View {
+        ZStack {
+            Color.black.opacity(0.65)
+                .ignoresSafeArea()
+
+            VStack(spacing: 12) {
+                ProgressView()
+                    .progressViewStyle(.circular)
+                    .tint(.white)
+                Text("Rendering graded video…")
+                    .font(.headline)
+                    .foregroundColor(.white)
+            }
+            .padding(24)
+            .background(Color.black.opacity(0.75), in: RoundedRectangle(cornerRadius: 18))
+        }
+        .transition(.opacity)
     }
 }
