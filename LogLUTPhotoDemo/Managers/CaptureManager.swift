@@ -26,7 +26,8 @@ final class CaptureManager: NSObject, ObservableObject {
     
     // Flag to indicate if the latest photo was processed as already-Log; kept for compatibility.
     public var lastPhotoIsScientificLog = false
-    @Published var lastExposureGain: Float = 1.0
+    @Published var lastExposureGain: Float?
+    @Published var lastWBGains: SIMD3<Float>?
     
     // Track if we have successfully configured Apple Log on the device
     // Accessed primarily on sessionQueue
@@ -47,6 +48,9 @@ final class CaptureManager: NSObject, ObservableObject {
     private var supportedPhotoDimensions: [CMVideoDimensions] = []
     private var highResolutionDimensions: CMVideoDimensions?
     private var standardPhotoDimensions: CMVideoDimensions?
+    
+    // Keep reference to the delegate to prevent premature deallocation
+    private var activePhotoDelegate: CaptureManagerPhotoDelegate?
     // Default ON for troubleshooting; set env LOG_LUT_DEBUG=0 to silence.
     nonisolated(unsafe) private let debugLoggingEnabled = ProcessInfo.processInfo.environment["LOG_LUT_DEBUG"] != "1"
 
@@ -153,7 +157,33 @@ final class CaptureManager: NSObject, ObservableObject {
         if photoOutput.supportedFlashModes.contains(.auto) {
             settings.flashMode = .auto
         }
-        photoOutput.capturePhoto(with: settings, delegate: self)
+        
+        // Use a custom delegate to handle the photo capture completion
+        let delegate = CaptureManagerPhotoDelegate(assumeAppleLog: false) { [weak self] image, wbGains in
+            guard let self = self else { return }
+            
+            // Release the delegate reference
+            self.activePhotoDelegate = nil
+            
+            if let wbGains {
+                Task { @MainActor in
+                    self.lastWBGains = wbGains
+                }
+            }
+            
+            DispatchQueue.main.async {
+                self.capturedImage = image
+                self.captureState = .idle
+                if self.debugLoggingEnabled {
+                    print("📸 [CaptureManager] Photo stored")
+                }
+            }
+        }
+        
+        // Retain the delegate
+        self.activePhotoDelegate = delegate
+        
+        photoOutput.capturePhoto(with: settings, delegate: delegate)
     }
 
     private func setupSession() {
@@ -265,16 +295,34 @@ final class CaptureManager: NSObject, ObservableObject {
     }
 }
 
-extension CaptureManager: AVCapturePhotoCaptureDelegate {
+// Custom delegate to handle photo capture completion
+private class CaptureManagerPhotoDelegate: NSObject, AVCapturePhotoCaptureDelegate {
+    private let completion: (CIImage?, SIMD3<Float>?) -> Void
+    private let assumeAppleLog: Bool
+    private let debugLoggingEnabled = ProcessInfo.processInfo.environment["LOG_LUT_DEBUG"] != "1"
+    private let pipeline = AppleLogPipeline() // Assuming pipeline is available or passed in
+
+    init(assumeAppleLog: Bool, completion: @escaping (CIImage?, SIMD3<Float>?) -> Void) {
+        self.assumeAppleLog = assumeAppleLog
+        self.completion = completion
+    }
+
+    nonisolated private func debugLog(_ message: String) {
+        guard debugLoggingEnabled else { return }
+        print(message)
+    }
+
     func photoOutput(_ output: AVCapturePhotoOutput,
                      didFinishProcessingPhoto photo: AVCapturePhoto,
                      error: Error?) {
-        if let error = error {
-            DispatchQueue.main.async {
-                self.captureState = .failed(error)
-            }
+        guard error == nil else {
+            completion(nil, nil)
             return
         }
+
+        // Extract White Balance Gains from DNG Metadata
+        let wbGains = photo.extractWhiteBalanceGains()
+        debugLog("🌡️ [Capture] Extracted WB Gains: R=\(String(format: "%.3f", wbGains.x)) G=\(String(format: "%.3f", wbGains.y)) B=\(String(format: "%.3f", wbGains.z))")
 
         // 1. Get the ISP's mathematical "Correct Exposure"
         let exposureInfo = photo.extractExposureInfo()
@@ -302,6 +350,7 @@ extension CaptureManager: AVCapturePhotoCaptureDelegate {
                 // Decode the RAW image (Linear P3)
                 guard let rawCIImage = decodeProRAW(data) else {
                     print("❌ [CaptureManager] Failed to decode CIImage from RAW data via CIRAWFilter")
+                    completion(nil, nil)
                     return
                 }
                 
@@ -318,13 +367,13 @@ extension CaptureManager: AVCapturePhotoCaptureDelegate {
                 // Hand off to the pipeline; this image is linear P3 from CIRAWFilter (tone map off).
                 // The pipeline will handle Auto-Exposure and Log encoding.
                 ciImage = rawCIImage
-                self.lastPhotoIsScientificLog = false
+                // self.lastPhotoIsScientificLog = false // This property is on CaptureManager, not PhotoCaptureDelegate
             }
         } else if let pixelBuffer = photo.pixelBuffer {
             ciImage = CIImage.appleLogImage(from: pixelBuffer,
                                             context: "CaptureManager.photoOutput",
                                             assumeAppleLog: false)
-            self.lastPhotoIsScientificLog = false // Standard capture is usually handled by pipeline detection or isLog=true if Apple Log profile
+            // self.lastPhotoIsScientificLog = false // This property is on CaptureManager, not PhotoCaptureDelegate
         }
 
         // Fallback to encoded data (HEIC/JPEG) if not already created
@@ -336,20 +385,10 @@ extension CaptureManager: AVCapturePhotoCaptureDelegate {
         let transferString = photo.metadata[kCVImageBufferTransferFunctionKey as String] as? String
         let primariesString = photo.metadata[kCVImageBufferColorPrimariesKey as String] as? String
 
-        let isLogCapture: Bool = {
-            if let transfer = photo.metadata[kCVImageBufferTransferFunctionKey as String] as? String,
-               transfer.localizedCaseInsensitiveContains("applelog") {
-                return true
-            }
-            return false // Photos do not emit Apple Log; treat as non-Log so pipeline will encode.
-        }()
+        let isAppleLog = transferString?.localizedCaseInsensitiveContains("applelog") ?? false
 
         guard var ciImage else {
-            DispatchQueue.main.async {
-                self.captureState = .failed(NSError(domain: "CaptureManager",
-                                                    code: -2,
-                                                    userInfo: [NSLocalizedDescriptionKey: "Unable to decode photo"]))
-            }
+            completion(nil, nil)
             return
         }
 
@@ -398,7 +437,7 @@ extension CaptureManager: AVCapturePhotoCaptureDelegate {
             ciImage = ciImage.settingProperties([CIImageOption.colorSpace: hlg])
         }
 
-        ciImage = ciImage.settingAppleLogEncoded(isLogCapture)
+        ciImage = ciImage.settingAppleLogEncoded(isAppleLog)
 
         if debugLoggingEnabled {
             if let exif = photo.metadata["{Exif}"] as? [String: Any],
@@ -411,48 +450,12 @@ extension CaptureManager: AVCapturePhotoCaptureDelegate {
             print("   - AppleLogEncoded: \(ciImage.appleLogEncoded)")
         }
 
-        DispatchQueue.main.async {
-            self.capturedImage = ciImage
-            self.lastExposureGain = exposureInfo.totalGain
-            
-            self.captureState = .idle
-
-            if self.debugLoggingEnabled {
-                print("📸 [CaptureManager] Photo stored")
-            }
-        }
-    }
-
-    private func applyZoomFactor(_ factor: CGFloat) {
-        sessionQueue.async { [weak self] in
-            self?.applyZoomFactorLocked(factor)
-        }
-    }
-
-    private func applyZoomFactorLocked(_ factor: CGFloat) {
-        guard let device = currentDevice else { return }
-        let minZoom = max(device.minAvailableVideoZoomFactor, 1)
-        let maxZoom = device.maxAvailableVideoZoomFactor
-        let clamped = min(max(factor, minZoom), maxZoom)
-
-        do {
-            try device.lockForConfiguration()
-            device.videoZoomFactor = clamped
-            device.isSubjectAreaChangeMonitoringEnabled = true
-            device.unlockForConfiguration()
-            DispatchQueue.main.async {
-                self.currentZoomFactor = clamped
-                self.maxZoomFactor = maxZoom
-            }
-        } catch {
-            DispatchQueue.main.async {
-                self.captureState = .failed(error)
-            }
-        }
+        // Pass the image and WB gains to the completion handler
+        completion(ciImage, wbGains)
     }
 
     /// Decode ProRAW (DNG) data to a linear Display P3 CIImage with tone-mapping disabled.
-    private func decodeProRAW(_ data: Data) -> CIImage? {
+    fileprivate func decodeProRAW(_ data: Data) -> CIImage? {
         // Prefer the typed CIRAWFilter API for stable property access.
         guard let rawFilter = CIRAWFilter(imageData: data, options: nil) else {
             debugLog("❌ [CaptureManager] CIRAWFilter(imageData:) failed")
@@ -496,6 +499,36 @@ extension CaptureManager: AVCapturePhotoCaptureDelegate {
             filter.setValue(value, forKey: key)
         } else if debugLoggingEnabled {
             debugLog("⚠️ [CIRAWFilter] Missing key \(key)")
+        }
+    }
+}
+
+extension CaptureManager {
+    private func applyZoomFactor(_ factor: CGFloat) {
+        sessionQueue.async { [weak self] in
+            self?.applyZoomFactorLocked(factor)
+        }
+    }
+
+    private func applyZoomFactorLocked(_ factor: CGFloat) {
+        guard let device = currentDevice else { return }
+        let minZoom = max(device.minAvailableVideoZoomFactor, 1)
+        let maxZoom = device.maxAvailableVideoZoomFactor
+        let clamped = min(max(factor, minZoom), maxZoom)
+
+        do {
+            try device.lockForConfiguration()
+            device.videoZoomFactor = clamped
+            device.isSubjectAreaChangeMonitoringEnabled = true
+            device.unlockForConfiguration()
+            DispatchQueue.main.async {
+                self.currentZoomFactor = clamped
+                self.maxZoomFactor = maxZoom
+            }
+        } catch {
+            DispatchQueue.main.async {
+                self.captureState = .failed(error)
+            }
         }
     }
 
@@ -990,22 +1023,21 @@ extension AVCapturePhoto {
         let totalGain: Float
     }
     
-    func extractExposureInfo() -> ExposureInfo {
+    func extractExposureInfo() -> ExposureInfo? {
         // 1. Get the top-level metadata dictionary
         guard let metadata = self.metadata as? [String: Any] else {
-            return ExposureInfo(baseline: 0, bias: 0, totalGain: 1.0)
+            return nil
         }
         
-        // 2. Extract Baseline Exposure (The "Hidden" ISP Boost)
-        // Key: kCGImagePropertyDNGBaselineExposure
+        // 2. Extract Baseline Exposure
         var baseline: Float = 0.0
-        if let dngDict = metadata["{DNG}"] as? [String: Any],
-           let dngBaseline = dngDict["BaselineExposure"] as? NSNumber {
-            baseline = dngBaseline.floatValue
+        if let dngDict = metadata["{DNG}"] as? [String: Any] {
+            if let dngBaseline = dngDict["BaselineExposure"] as? NSNumber {
+                baseline = dngBaseline.floatValue
+            }
         }
         
-        // 3. Extract Exposure Bias (User's EV Slider)
-        // Key: kCGImagePropertyExifExposureBiasValue
+        // 3. Extract Exposure Bias
         var bias: Float = 0.0
         if let exifDict = metadata["{Exif}"] as? [String: Any],
            let exifBias = exifDict["ExposureBiasValue"] as? NSNumber {
@@ -1013,12 +1045,47 @@ extension AVCapturePhoto {
         }
         
         // 4. Calculate Total Gain
-        // Formula: 2^(Baseline + Bias)
         let totalEV = baseline + bias
         let totalGain = pow(2.0, totalEV)
         
         print("💡 [ISP Opinion] Baseline: \(baseline) + Bias: \(bias) = Total EV: \(totalEV) -> Gain: \(totalGain)x")
         
+        // Safety: If ISP says 0 EV (Gain 1.0), it's likely wrong/missing for a Raw.
+        // Fallback to Auto-Exposure.
+        if totalGain <= 1.01 {
+            print("⚠️ [ISP Opinion] Gain is 1.0 (Dark). Falling back to Auto-Exposure.")
+            return nil
+        }
+        
         return ExposureInfo(baseline: baseline, bias: bias, totalGain: totalGain)
+    }
+}
+
+extension AVCapturePhoto {
+    func extractWhiteBalanceGains() -> SIMD3<Float> {
+        // 1. Get DNG Metadata
+        guard let metadata = self.metadata as? [String: Any],
+              let dng = metadata["{DNG}"] as? [String: Any],
+              let neutral = dng["AsShotNeutral"] as? [NSNumber],
+              neutral.count == 3 else {
+            // Fallback (1,1,1) means "Don't change anything"
+            return SIMD3<Float>(1.0, 1.0, 1.0)
+        }
+        
+        // 2. Read the ISP's calculated "White Point"
+        let r = neutral[0].floatValue
+        let g = neutral[1].floatValue
+        let b = neutral[2].floatValue
+        
+        // 3. Convert to GAINS
+        // The DNG tag describes the "White Color".
+        // To fix it, we must DIVIDE the image by this color (or multiply by inverse).
+        // Standard DNG Math: Output = Input / Neutral
+        
+        let redGain   = 1.0 / r
+        let greenGain = 1.0 / g
+        let blueGain  = 1.0 / b
+        
+        return SIMD3<Float>(redGain, greenGain, blueGain)
     }
 }

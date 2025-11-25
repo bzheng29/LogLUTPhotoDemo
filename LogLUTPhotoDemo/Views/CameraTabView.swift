@@ -144,7 +144,11 @@ struct CameraTabView: View {
             pipeline.handlePhotoPickerSelection(newValue)
         }
         .onReceive(captureManager.$capturedImage.compactMap { $0 }) { image in
-            pipeline.setSourceImage(image, isAppleLogEncoded: captureManager.lastPhotoIsScientificLog)
+            print("📱 [CameraTabView] Received captured image. Presenting Review Sheet.")
+            pipeline.setSourceImage(image,
+                                    isAppleLogEncoded: captureManager.lastPhotoIsScientificLog,
+                                    inputGain: captureManager.lastExposureGain,
+                                    wbGains: captureManager.lastWBGains)
             showPreviewSheet = true
         }
         .onReceive(captureManager.$latestVideoFrame) { image in

@@ -127,6 +127,26 @@ struct CameraPreviewReviewView: View {
 
     private var controlBar: some View {
         VStack(spacing: 16) {
+            // Exposure Slider
+            VStack(spacing: 8) {
+                HStack {
+                    Text("Exposure")
+                        .font(.caption)
+                        .foregroundColor(.white.opacity(0.7))
+                    
+                    Spacer()
+                    
+                    Text(String(format: "%+.1f EV", pipeline.manualExposureEV))
+                        .font(.caption.monospacedDigit())
+                        .foregroundColor(.white)
+                        .frame(width: 60, alignment: .trailing)
+                }
+                
+                Slider(value: $pipeline.manualExposureEV, in: -3...3)
+                    .tint(.white)
+            }
+            .padding(.horizontal, 24)
+
             // LUT Intensity control
             VStack(spacing: 8) {
                 HStack {

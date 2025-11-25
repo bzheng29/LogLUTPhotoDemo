@@ -22,8 +22,8 @@ final class AppleLogPipeline {
             vec3 color = pixel.rgb;
             
             // 1. Black Pedestal: Lift deep blacks slightly to prevent crushing.
-            // 0.01 is roughly code value 10 in 10-bit, providing a safer floor for shadows.
-            color = max(vec3(0.0), color + 0.01);
+            // 0.002 is roughly code value 2 in 10-bit, providing a safer floor for shadows.
+            color = max(vec3(0.0), color + 0.002);
             
             // 2. Lift Formula: x / (x + 0.18) * (x * 2.0 + 0.18)
             vec3 lifted = color / (color + 0.18) * (color * 2.0 + 0.18);
@@ -37,23 +37,6 @@ final class AppleLogPipeline {
     // We use a Soft Knee at 1.0. Values > 1.0 are compressed.
     static let highlightCompressionKernel = CIColorKernel(source:
         """
-        kernel vec4 highlightCompression(__sample pixel) {
-            vec3 color = pixel.rgb;
-            float threshold = 1.0;
-            
-            // Soft Knee Compression
-            // If x < threshold, return x
-            // If x >= threshold, return threshold + (x - threshold) / (1.0 + (x - threshold) * 0.5)
-            
-            vec3 compressed = color;
-            
-            // R
-            if (color.r > threshold) {
-                compressed.r = threshold + (color.r - threshold) / (1.0 + (color.r - threshold) * 0.5);
-            }
-            // G
-            if (color.g > threshold) {
-                compressed.g = threshold + (color.g - threshold) / (1.0 + (color.g - threshold) * 0.5);
             }
             // B
             if (color.b > threshold) {
@@ -61,6 +44,33 @@ final class AppleLogPipeline {
             }
             
             return vec4(compressed, pixel.a);
+        }
+        """
+    )
+    
+    // "The Video Emulator" Kernel
+    // Combines CDL (Slope/Offset/Power) + Saturation in one pass.
+    // Matches the "Golden Recipe" for ProRAW -> Apple Log.
+    static let videoEmulationKernel = CIColorKernel(source:
+        """
+        kernel vec4 applyVideoEmulation(__sample s, vec3 slope, vec3 offset, vec3 power, float saturation) {
+            vec3 color = s.rgb;
+            
+            // A. Apply Slope (Exposure) & Offset (Lift)
+            // Slope = 1.4 (Compensates for underexposure)
+            // Offset = 0.005 (The "Milk" Factor)
+            color = color * slope + offset;
+            
+            // B. Apply Power (Gamma)
+            // Power = 1.0 (Linear)
+            color = pow(max(color, vec3(0.0)), power);
+            
+            // C. Apply Saturation (Pre-Log Boost)
+            // Saturation = 1.35
+            float luma = dot(color, vec3(0.2126, 0.7152, 0.0722));
+            color = mix(vec3(luma), color, saturation);
+            
+            return vec4(color, s.a);
         }
         """
     )
@@ -94,28 +104,17 @@ final class AppleLogPipeline {
     }
 
     // 处理顺序：统一到 AWG 线性 → Apple Log 编码 → LUT → 根据 LUT 输出色域再转换 → 按强度混合。
-    func process(_ sourceImage: CIImage, lut: CubeLUT, intensity: Float, isAppleLogEncoded: Bool = false, inputGain: Float? = nil) -> CIImage? {
+    func process(_ sourceImage: CIImage, lut: CubeLUT, intensity: Float, isAppleLogEncoded: Bool = false, inputGain: Float? = nil, manualExposureEV: Float = 0.0, wbGains: SIMD3<Float>? = nil) -> CIImage? {
         let workingSpace = AppleLogPipeline.workingSpace(for: lut)
         let sourceSpace = sourceImage.colorSpace ?? displayColorSpace
         let sourceIsAWGLinear = AppleLogPipeline.isAWGPrimaries(sourceImage.colorSpace ?? displayColorSpace)
         
-        // 1. Determine if input is Apple Log
-        // If explicitly flagged (e.g. from Scientific Pipeline), trust it.
-        // Otherwise check metadata.
-        // 1. Determine if input is Apple Log
-        // If explicitly flagged (e.g. from Scientific Pipeline), trust it.
-        let isLog = isAppleLogEncoded
-        
-        var appleLog: CIImage
         var workingLinear: CIImage
+        var appleLog: CIImage
         
-        if isLog {
-            // Input is ALREADY Apple Log (e.g. from Scientific Pipeline or Log Video)
-            // We assume it is already in AWG color space if it came from our pipeline.
-            
-            // CRITICAL FIX: Tag the image as AWG so Core Image doesn't assume P3.
-            // The Scientific Pipeline returns a nil-space CIImage (raw numbers).
-            // We must label it "Apple Wide Gamut" before touching it.
+        if isAppleLogEncoded {
+            // If input is already Apple Log (e.g. from video), we assume it's in the correct space.
+            // We tag it as AWG (Apple Log's native primaries) so subsequent ops know.
             appleLog = tagColorSpace(sourceImage, colorSpace: workingColorSpace)
             
             debugLog("✅ [Pipeline] Input is already Apple Log. Tagged as AWG. Skipping SDR->Log conversion.")
@@ -151,27 +150,28 @@ final class AppleLogPipeline {
             let isLinearP3 = sourceName.localizedCaseInsensitiveContains("displayp3")
             let nonLogLabel = isLinearP3 ? "Linear P3 input (RAW)" : "SDR/Unknown input"
             debugLog("⚠️ [Pipeline] Processing as NON-Log input: \(nonLogLabel) -> working linear")
+            
             if isLinearP3 {
-                // P3 RAW: Convert to Working Space (Rec2020) before processing.
-                // User requested Linear P3 -> Rec2020.
-                workingLinear = convertToWorkingLinear(sourceImage, space: workingSpace)
-            } else {
-                workingLinear = convertToWorkingLinear(sourceImage, space: workingSpace)
-            }
-            if isLinearP3 {
-                // P3 RAW: Auto-Expose to target Middle Gray.
-                // 1. Calculate Average Luminance
-                // --- AUTO-EXPOSURE (Smart Metering) ---
-                // Problem: EDR highlights (values > 1.0) skew the average up, causing underexposure.
-                // Solution: Meter on a CLAMPED version of the image (0-1 range).
-                // This ignores the "intensity" of the sun/lights and focuses on the scene structure.
+                // 1. Apply Custom P3 -> AWG Matrix (Fixes Yellow Reds)
+                // Display P3 -> Apple Wide Gamut
+                let p3ToAWG = simd_float3x3(columns: (
+                    simd_float3(0.7536, 0.0567, 0.0105), // Red
+                    simd_float3(0.1563, 0.8945, 0.0243), // Green
+                    simd_float3(0.0901, 0.0488, 0.9652)  // Blue
+                ))
                 
+                if let converted = sourceImage.applyingColorMatrix(p3ToAWG) {
+                    workingLinear = converted
+                    debugLog("🎨 [Pipeline] Applied Custom P3 -> AWG Matrix")
+                } else {
+                    workingLinear = sourceImage
+                }
+                
+                // P3 RAW: Auto-Expose to target Middle Gray.
                 var clampedEV: Float = 0.0
                 
                 if let gain = inputGain {
                     // --- ISP OPINION (Robust) ---
-                    // Use the Baseline Exposure + Bias calculated by Apple's ISP.
-                    // This is much more reliable than our manual metering.
                     let autoEV = log2(gain)
                     clampedEV = max(0.0, min(8.0, autoEV))
                     debugLog("💡 [AutoExp] Using ISP Gain: \(gain) -> EV: \(clampedEV)")
@@ -212,8 +212,8 @@ final class AppleLogPipeline {
                     let avgLuminance = 0.2126 * avgR + 0.7152 * avgG + 0.0722 * avgB
                     let safeLuma = max(avgLuminance, 0.0001)
                     
-                    // Target: Map SDR Average to 0.25 (Brighter, more "Pop" than 0.18)
-                    let targetLuma: Float = 0.25
+                    // Target: Map SDR Average to 0.18 (Standard Middle Gray)
+                    let targetLuma: Float = 0.18
                     let exposureGain = targetLuma / safeLuma
                     
                     // Convert Gain to EV: EV = log2(Gain)
@@ -225,18 +225,40 @@ final class AppleLogPipeline {
                     debugLog("💡 [AutoExp] Clamped Metering (0-1). AvgLuma=\(String(format: "%.4f", avgLuminance)) -> Gain=\(String(format: "%.2f", exposureGain)) -> EV=\(String(format: "%.2f", clampedEV))")
                 }
                 
+                // --- WHITE BALANCE (ISP + Vintage Bias) ---
+                if let wb = wbGains {
+                     debugLog("🌡️ [Pipeline] Applying ISP White Balance + Vintage Bias")
+                     workingLinear = applyVintageWB(workingLinear, ispGains: wb)
+                }
+                
+                // 1. Apply Auto-Exposure (Standard 18% Gray)
                 workingLinear = applyExposureEV(workingLinear, ev: clampedEV)
                 
-                // --- SHADOW LIFT (User Requested Fix) ---
-                // Algorithm: color / (color + 0.18) * (color * 2.0 + 0.18)
-                // This lifts deep shadows while preserving the neon highlights.
-                if let liftKernel = AppleLogPipeline.shadowLiftKernel {
-                    let lifted = liftKernel.apply(extent: workingLinear.extent, arguments: [workingLinear])
-                    if let lifted = lifted {
-                        workingLinear = lifted
-                        debugLog("✨ [Pipeline] Applied Shadow Lift Tone Mapping")
-                    }
+                // --- VIDEO EMULATION (Golden Recipe) ---
+                // Matches ProRAW to Apple Log Video.
+                // 1. Slope (Exposure): 1.4 (Compensates for underexposure)
+                // 2. Offset (Lift): 0.005 (The "Milk" Factor)
+                // 3. Power (Gamma): 1.0 (Linear)
+                // 4. Saturation: 1.35 (Pre-Log Boost)
+                
+                let slopeVal: Float = 1.4
+                let offsetVal: Float = 0.005
+                let powerVal: Float = 1.0
+                let satVal: Float = 1.35
+                
+                let slope = SIMD3<Float>(slopeVal, slopeVal, slopeVal)
+                let offset = SIMD3<Float>(offsetVal, offsetVal, offsetVal)
+                let power = SIMD3<Float>(powerVal, powerVal, powerVal)
+                
+                debugLog("📼 [Pipeline] Applying Video Emulation (Slope: \(slopeVal), Offset: \(offsetVal), Power: \(powerVal), Sat: \(satVal))")
+                
+                if let emulated = applyVideoEmulation(workingLinear, slope: slope, offset: offset, power: power, saturation: satVal) {
+                    workingLinear = emulated
                 }
+                
+                // 3. Apply Manual Exposure (User Slider)
+                // Allows fine-tuning on top of the auto/video gain.
+                workingLinear = applyExposureEV(workingLinear, ev: manualExposureEV)
                 
                 // --- HIGHLIGHT COMPRESSION (Shoulder Roll-off) ---
                 // Compresses values > 1.0 to squeeze EDR data into Log container.
@@ -247,6 +269,10 @@ final class AppleLogPipeline {
                         debugLog("✨ [Pipeline] Applied Highlight Compression (Shoulder)")
                     }
                 }
+            } else {
+                // Non-P3 Input (e.g. Rec709)
+                // Just convert to working space
+                workingLinear = convertToWorkingLinear(sourceImage, space: workingSpace)
             }
             logPixelValue(workingLinear, label: isLinearP3 ? "Working Linear (Exposed + Lifted + Compressed)" : "Working Linear (from SDR)")
             
@@ -312,21 +338,21 @@ private final class AppleLogPipelineWarnings {
 
 private extension AppleLogPipeline {
     enum WorkingSpace {
-        case appleWideGamut
+        case rec2020
         case rec709
     }
 
     // Apple Log uses BT.2020 primaries.
-    // We treat "AWG" (Apple Wide Gamut) as BT.2020 in this pipeline.
+    // We use Rec.2020 as the working space.
     // Matrix: Display P3 -> BT.2020
-    static let p3ToAWGMatrix = simd_float3x3(rows: [
+    static let p3ToRec2020Matrix = simd_float3x3(rows: [
         SIMD3(0.731381, 0.123051, 0.145568),
         SIMD3(0.039880, 0.813966, 0.146153),
         SIMD3(0.016111, 0.066708, 0.917181)
     ])
 
     // Matrix: BT.2020 -> Display P3
-    static let awgToP3Matrix = simd_float3x3(rows: [
+    static let rec2020ToP3Matrix = simd_float3x3(rows: [
         SIMD3(1.381978, -0.193471, -0.188507),
         SIMD3(-0.064189, 1.253795, -0.189605),
         SIMD3(-0.019607, -0.087792, 1.107399)
@@ -364,7 +390,7 @@ private extension AppleLogPipeline {
         case .linearRec709:
             return .rec709
         default:
-            return .appleWideGamut
+            return .rec2020
         }
     }
 
@@ -473,36 +499,36 @@ private extension AppleLogPipeline {
 
     func convertToWorkingLinear(_ image: CIImage, space: WorkingSpace) -> CIImage {
         switch space {
-        case .appleWideGamut:
-            return convertToAWGLinear(image)
+        case .rec2020:
+            return convertToRec2020Linear(image)
         case .rec709:
             return convertToRec709Linear(image)
         }
     }
 
-    func convertToAWGLinear(_ image: CIImage) -> CIImage {
+    func convertToRec2020Linear(_ image: CIImage) -> CIImage {
         let sourceSpace = image.colorSpace ?? displayColorSpace
         let sourceName = sourceSpace.name as String? ?? "nil"
         debugLog("   [Convert] Source Space: \(sourceName)")
         
-        // If the source is already BT.2020/HLG/PQ (same primaries as AWG), skip P3 matrix.
-        let isAWGPrimaries = Self.isAWGPrimaries(sourceSpace)
-        debugLog("   [Convert] Is Source AWG Primaries? \(isAWGPrimaries)")
+        // If the source is already BT.2020/HLG/PQ, skip P3 matrix.
+        let isRec2020Primaries = Self.isAWGPrimaries(sourceSpace) // Reusing helper, it checks for 2020/HLG/PQ
+        debugLog("   [Convert] Is Source Rec2020 Primaries? \(isRec2020Primaries)")
         
         let matched = image.matchedToWorkingSpace(from: sourceSpace) ?? image
 
         // Ensure working colorSpace is attached for downstream stages
         let taggedMatch = tagColorSpace(matched, colorSpace: workingColorSpace)
         
-        if isAWGPrimaries {
-            debugLog("   [Convert] Source is already AWG-compatible. Skipping conversion.")
+        if isRec2020Primaries {
+            debugLog("   [Convert] Source is already Rec2020-compatible. Skipping conversion.")
             return taggedMatch
         }
 
         // If working space is P3 (or other), matched is in that space. 
-        // We assume it's P3-like and convert P3 values -> AWG values manually.
-        debugLog("   [Convert] Applying Manual P3 -> AWG Matrix.")
-        let converted = taggedMatch.applyingColorMatrix(Self.p3ToAWGMatrix) ?? taggedMatch
+        // We assume it's P3-like and convert P3 values -> Rec2020 values manually.
+        debugLog("   [Convert] Applying Manual P3 -> Rec2020 Matrix.")
+        let converted = taggedMatch.applyingColorMatrix(Self.p3ToRec2020Matrix) ?? taggedMatch
         // Re-tag after matrix in case CI lost colorSpace
         return tagColorSpace(converted, colorSpace: workingColorSpace)
     }
@@ -577,15 +603,15 @@ private extension AppleLogPipeline {
 
     func convertToDisplaySpace(_ image: CIImage, space: WorkingSpace) -> CIImage {
         switch space {
-        case .appleWideGamut:
-            return convertAWGLinearToDisplay(image)
+        case .rec2020:
+            return convertRec2020LinearToDisplay(image)
         case .rec709:
             return convertRec709LinearToDisplay(image)
         }
     }
 
-    func convertAWGLinearToDisplay(_ image: CIImage) -> CIImage {
-        let p3Linear = image.applyingColorMatrix(Self.awgToP3Matrix) ?? image
+    func convertRec2020LinearToDisplay(_ image: CIImage) -> CIImage {
+        let p3Linear = image.applyingColorMatrix(Self.rec2020ToP3Matrix) ?? image
         return convertLinearP3ToDisplay(p3Linear)
     }
 
@@ -635,6 +661,8 @@ private extension AppleLogPipeline {
         }
         return adjusted
     }
+
+
 
     func lutInputColorSpace(for inputSpace: CubeLUT.InputSpace) -> CGColorSpace? {
         switch inputSpace {
@@ -831,16 +859,16 @@ extension AppleLogPipeline {
         let avgLuminance = 0.2126 * rAvg + 0.7152 * gAvg + 0.0722 * bAvg
         let safeLuma = max(avgLuminance, 0.0001)
         
-        // Target: Map Average Luminance to 0.18 (Standard Middle Gray)
-        // We use 0.18 because we are metering the SUBJECT (Center), not the whole room.
-        let targetLuma: Float = 0.18
+        // Target: Map Average Luminance to 0.25 (Brighter/Pop)
+        // We use 0.25 because we are metering the SUBJECT (Center), not the whole room.
+        let targetLuma: Float = 0.25
         let exposureGain = targetLuma / safeLuma
         
         // Convert Gain to EV: EV = log2(Gain)
         let autoEV = log2(exposureGain)
         
-        // Clamp EV to reasonable limits (-4 to +6)
-        let clampedEV = max(-4.0, min(6.0, autoEV))
+        // Clamp EV to reasonable limits (-4 to +10)
+        let clampedEV = max(-4.0, min(10.0, autoEV))
         
         debugLog("🧪 [Scientific] Auto-Exposure (Center): AvgLuma=\(String(format: "%.4f", avgLuminance)) -> Gain=\(String(format: "%.2f", exposureGain)) -> EV=\(String(format: "%.2f", clampedEV))")
         
@@ -863,13 +891,13 @@ extension AppleLogPipeline {
             }
         }
         
-        let awgLinear = colorSpaceTransform(exposed, forwardMatrix: forwardMatrix)
-        logPixelValue(awgLinear, label: "4. CST (Linear AWG)")
+        let rec2020Linear = colorSpaceTransform(exposed, forwardMatrix: forwardMatrix)
+        logPixelValue(rec2020Linear, label: "4. CST (Linear Rec2020)")
 
         // 5. Apple Log Encoding
-        // Now we have Linear AWG data, we apply the Log curve.
-        // Note: The kernel expects Linear AWG input.
-        let logEncoded = applyAppleLogTransfer(to: awgLinear)
+        // Now we have Linear Rec2020 data, we apply the Log curve.
+        // Note: The kernel expects Linear Rec2020 input.
+        let logEncoded = applyAppleLogTransfer(to: rec2020Linear)
         logPixelValue(logEncoded, label: "5. Log Encoded")
         
         // 6. Tag as Apple Log / Rec2020 for the LUT
@@ -993,19 +1021,19 @@ extension AppleLogPipeline {
         // So it maps Camera RGB -> XYZ (D65).
         let camToXYZ_D65 = forwardMatrix
         
-        // 2. XYZ (D65) -> Apple Wide Gamut
-        // Matrix from User / Apple Log 2 White Paper.
+        // 2. XYZ (D65) -> Rec 2020
+        // Matrix: XYZ -> Rec 2020 (D65)
         // Column-Major:
-        let xyzToAWG: [CGFloat] = [
-            1.3436, -0.3133, -0.0303, // Col 1
-            -0.4867, 1.4252, 0.0615,  // Col 2
-            -0.0786, 0.1736, 1.1128   // Col 3
+        let xyzToRec2020: [CGFloat] = [
+             1.716651, -0.666684,  0.017640, // Col 1
+            -0.355671,  1.616481, -0.042771, // Col 2
+            -0.253366,  0.015769,  0.942103  // Col 3
         ]
         
-        // Combine: Final = XYZ_to_AWG * Cam_to_XYZ
-        let finalMatrix = multiply3x3(xyzToAWG, camToXYZ_D65)
+        // Combine: Final = XYZ_to_Rec2020 * Cam_to_XYZ
+        let finalMatrix = multiply3x3(xyzToRec2020, camToXYZ_D65)
         
-        debugLog("   -> [CST] Calculated Final Matrix (Cam -> AWG):")
+        debugLog("   -> [CST] Calculated Final Matrix (Cam -> Rec2020):")
         debugLog("      [\(finalMatrix[0]), \(finalMatrix[3]), \(finalMatrix[6])]")
         debugLog("      [\(finalMatrix[1]), \(finalMatrix[4]), \(finalMatrix[7])]")
         debugLog("      [\(finalMatrix[2]), \(finalMatrix[5]), \(finalMatrix[8])]")
@@ -1050,5 +1078,45 @@ private extension simd_float3x3 {
                         y: CGFloat(row.y),
                         z: CGFloat(row.z),
                         w: 0)
+    }
+}
+
+private extension AppleLogPipeline {
+    func applyVintageWB(_ image: CIImage, ispGains: SIMD3<Float>) -> CIImage {
+        // 1. Apply ISP Gains (Neutralize)
+        // NOTE: CIRAWFilter ALREADY applies the "As Shot" neutral (White Balance) by default.
+        // If we apply 'ispGains' here, we are double-correcting, leading to a massive Pink/Magenta tint.
+        // So we IGNORE 'ispGains' for the base correction and only apply the Vintage Bias.
+        
+        // 2. Apply Vintage Bias
+        // Tuned for "Golden/Creamy" look (Less Green, More Gold).
+        // R * 1.02 -> Slight Warmth
+        // G * 0.94 -> Subtle Magenta Shift (Safe)
+        // B * 0.92 -> Warmth
+        let vintageBias = SIMD3<Float>(1.02, 0.94, 0.92)
+        
+        // We use 1.0 for the base to avoid double-WB.
+        let finalR = 1.0 * vintageBias.x
+        let finalG = 1.0 * vintageBias.y
+        let finalB = 1.0 * vintageBias.z
+        
+        // Use CIColorMatrix for efficient GPU multiplication
+        return image.applyingFilter("CIColorMatrix", parameters: [
+            "inputRVector": CIVector(x: CGFloat(finalR), y: 0, z: 0, w: 0),
+            "inputGVector": CIVector(x: 0, y: CGFloat(finalG), z: 0, w: 0),
+            "inputBVector": CIVector(x: 0, y: 0, z: CGFloat(finalB), w: 0),
+            "inputBiasVector": CIVector(x: 0, y: 0, z: 0, w: 0)
+        ])
+    }
+    
+    func applyVideoEmulation(_ image: CIImage, slope: SIMD3<Float>, offset: SIMD3<Float>, power: SIMD3<Float>, saturation: Float) -> CIImage? {
+        guard let kernel = AppleLogPipeline.videoEmulationKernel else { return nil }
+        return kernel.apply(extent: image.extent, arguments: [
+            image,
+            CIVector(x: CGFloat(slope.x), y: CGFloat(slope.y), z: CGFloat(slope.z)),
+            CIVector(x: CGFloat(offset.x), y: CGFloat(offset.y), z: CGFloat(offset.z)),
+            CIVector(x: CGFloat(power.x), y: CGFloat(power.y), z: CGFloat(power.z)),
+            saturation
+        ])
     }
 }
